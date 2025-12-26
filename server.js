@@ -10,7 +10,7 @@ const ACS_CONFIG = {
     username: 'admin',
     password: 'acs_password_123',
     port: 7547,
-    dashboardPort: 3000
+    dashboardPort: 4757
 };
 
 // Database in-memory
