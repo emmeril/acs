@@ -1,1022 +1,993 @@
 const express = require('express');
+const bodyParser = require('body-parser');
 const xml2js = require('xml2js');
-const crypto = require('crypto');
-const basicAuth = require('express-basic-auth');
-const session = require('express-session');
-const app = express();
+const xmlbuilder = require('xmlbuilder');
+const basicAuth = require('basic-auth');
+const http = require('http');
 
-// Konfigurasi ACS
+const app = express();
+const PORT = process.env.PORT || 7854;
+
+// ========== KONFIGURASI SERVER ==========
 const ACS_CONFIG = {
-    username: 'admin',
-    password: 'acs_password_123',
-    port: 7547,
-    dashboardPort: 4757
+  // Username dan password untuk autentikasi ke ACS server
+  username: 'acsadmin',
+  password: 'acspass123',
+  
+  // Informasi server
+  serverName: 'Emmeril ACS Server',
+  adminEmail: 'admin@emmeril.com',
+  
+  // Konfigurasi WiFi - OPEN NETWORK (NO SECURITY)
+  wifi: {
+    ssid: 'Emmeril@Hotspot',
+    security: 'None', // WiFi open tanpa security
+    encryption: 'None'
+  },
+  
+  // Konfigurasi jaringan
+  network: {
+    lanIp: '192.168.1.1',
+    subnetMask: '255.255.255.0',
+    dhcpEnabled: false, // DHCP Server disabled
+    dhcpStartIp: '192.168.1.100',
+    dhcpEndIp: '192.168.1.200',
+    dhcpLeaseTime: '86400'
+  },
+  
+  // Connection Request Configuration
+  connectionRequest: {
+    // URL yang digunakan ONT/ONU untuk menerima perintah dari ACS
+    // Biasanya fixed di perangkat, tidak bisa diubah
+    url: 'http://0.0.0.0:58000', // URL default yang digunakan ONT/ONU
+    username: 'acsadmin',
+    password: 'acspass123'
+  }
 };
 
-// Database in-memory
-const connectedModems = new Map();
-const modemHistory = [];
+// ========== MIDDLEWARE ==========
+app.use(bodyParser.text({ type: 'text/xml' }));
+app.use(bodyParser.urlencoded({ extended: true }));
 
-// Middleware
-app.use(express.text({ type: 'text/xml' }));
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-app.use(session({
-    secret: 'acs_dashboard_secret_2024',
-    resave: false,
-    saveUninitialized: true,
-    cookie: { secure: false }
-}));
-
-// Middleware autentikasi
-app.use('/acs', basicAuth({
-    users: { [ACS_CONFIG.username]: ACS_CONFIG.password },
-    challenge: true,
-    realm: 'ACS Server'
-}));
-
-const dashboardAuth = basicAuth({
-    users: { [ACS_CONFIG.username]: ACS_CONFIG.password },
-    challenge: true,
-    realm: 'Dashboard Admin'
+// Middleware untuk logging
+app.use((req, res, next) => {
+  console.log(`[${new Date().toISOString()}] ${req.method} ${req.url} - ${req.ip}`);
+  next();
 });
 
-// Parser XML
-const xmlParser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false });
-const xmlBuilder = new xml2js.Builder({ xmldec: { version: '1.0', encoding: 'UTF-8' } });
+// Middleware untuk Basic Authentication
+const authenticate = (req, res, next) => {
+  const credentials = basicAuth(req);
+  
+  if (!credentials) {
+    console.log('❌ No credentials provided');
+    res.set('WWW-Authenticate', 'Basic realm="ACS Server"');
+    return res.status(401).send('Authentication required');
+  }
+  
+  const { name, pass } = credentials;
+  
+  if (name === ACS_CONFIG.username && pass === ACS_CONFIG.password) {
+    console.log(`✅ Authenticated: ${name}`);
+    next();
+  } else {
+    console.log(`❌ Invalid credentials: ${name}:${pass}`);
+    res.set('WWW-Authenticate', 'Basic realm="ACS Server"');
+    return res.status(401).send('Invalid username or password');
+  }
+};
 
-// Helper functions (sama seperti sebelumnya)
-function saveModemData(deviceInfo, clientIP) {
-    const deviceId = deviceInfo.SerialNumber?._ || 'unknown';
-    const oui = deviceInfo.OUI?._ || '';
-    const productClass = deviceInfo.ProductClass?._ || '';
-    const manufacturer = deviceInfo.Manufacturer?._ || '';
+// XML Parser
+const parser = new xml2js.Parser({ 
+  explicitArray: false, 
+  ignoreAttrs: false,
+  trim: true,
+  normalize: true
+});
+
+// Store connected devices
+const connectedDevices = new Map();
+
+// ========== DEVICE MODEL ==========
+class Device {
+  constructor(data) {
+    this.serialNumber = data.SerialNumber || '';
+    this.manufacturer = data.Manufacturer || '';
+    this.model = data.Model || '';
+    this.oui = data.OUI || '';
+    this.productClass = data.ProductClass || '';
+    this.ipAddress = data.IPAddress || '';
+    this.macAddress = data.MACAddress || '';
+    this.softwareVersion = data.SoftwareVersion || '';
+    this.hardwareVersion = data.HardwareVersion || '';
+    this.connectionRequestUser = data.ConnectionRequestUsername || '';
+    this.connectionRequestPassword = data.ConnectionRequestPassword || '';
+    this.lastInform = new Date();
+  }
+
+  isZTE() {
+    const manuf = (this.manufacturer || '').toLowerCase();
+    const oui = (this.oui || '').toLowerCase();
+    const model = (this.model || '').toLowerCase();
+    return manuf.includes('zte') || 
+           oui.includes('0019c6') || 
+           oui.includes('bcaec5') ||
+           model.includes('zte') ||
+           manuf.includes('中兴');
+  }
+
+  isHuawei() {
+    const manuf = (this.manufacturer || '').toLowerCase();
+    const oui = (this.oui || '').toLowerCase();
+    const model = (this.model || '').toLowerCase();
+    return manuf.includes('huawei') || 
+           oui.includes('00e0fc') || 
+           oui.includes('1c1d67') ||
+           oui.includes('4c1fcc') ||
+           model.includes('huawei');
+  }
+
+  getConfigType() {
+    if (this.isZTE()) return 'zte';
+    if (this.isHuawei()) return 'huawei';
+    return 'generic';
+  }
+}
+
+// ========== CONFIG GENERATOR ==========
+class ConfigGenerator {
+  // Generate config untuk Huawei dengan WiFi OPEN
+  static generateHuaweiConfig(serialNumber, ipAddress) {
+    const timestamp = new Date().toISOString();
+    const serverUrl = `http://${ipAddress}:${PORT}/acs`;
     
-    const modemData = {
-        id: deviceId,
-        serialNumber: deviceId,
-        oui: oui,
-        productClass: productClass,
-        manufacturer: manufacturer,
-        ipAddress: clientIP,
-        lastSeen: new Date(),
-        firstSeen: connectedModems.has(deviceId) ? connectedModems.get(deviceId).firstSeen : new Date(),
-        connectionCount: connectedModems.has(deviceId) ? connectedModems.get(deviceId).connectionCount + 1 : 1,
-        vendor: getVendorFromOUI(oui),
-        status: 'connected',
-        configStatus: 'pending'
-    };
+    const config = xmlbuilder.create('config', { version: '1.0', encoding: 'UTF-8' })
+      .att('version', '1.0')
+      .att('xmlns', 'http://www.huawei.com/ACS/Server')
+      .ele('Device')
+        .ele('System')
+          .ele('DeviceID', serialNumber).up()
+          .ele('SoftwareVersion', 'V500R019C10').up()
+          .ele('HardwareVersion', 'VER.B').up()
+          .ele('Manufacturer', 'Huawei').up()
+          .ele('Model', 'HG8245H').up()
+        .up()
+        .ele('Management')
+          .ele('ACS')
+            .ele('URL', serverUrl).up()
+            .ele('Username', ACS_CONFIG.username).up()
+            .ele('Password', ACS_CONFIG.password).up()
+            .ele('PeriodicInformEnable', '1').up()
+            .ele('PeriodicInformInterval', '3600').up()
+            .ele('PeriodicInformTime', '').up()
+            .ele('ConnectionRequestURL', ACS_CONFIG.connectionRequest.url).up()
+            .ele('ConnectionRequestUsername', ACS_CONFIG.connectionRequest.username).up()
+            .ele('ConnectionRequestPassword', ACS_CONFIG.connectionRequest.password).up()
+            .ele('CPEInterface', 'LAN').up()
+          .up()
+        .up()
+        .ele('Services')
+          .ele('WLAN')
+            .ele('SSID')
+              .ele('Index', '1').up()
+              .ele('Enable', 'true').up()
+              .ele('SSID', ACS_CONFIG.wifi.ssid).up()
+              .ele('Hide', 'false').up()
+              // WIFI OPEN - NO SECURITY
+              .ele('Security')
+                .ele('Mode', 'None').up() // None for open network
+                .ele('WEPEncryption', 'None').up()
+                .ele('WEPKeyIndex', '1').up()
+              .up()
+            .up()
+          .up()
+          .ele('DHCP')
+            .ele('Server')
+              .ele('Enable', 'false').up() // DHCP Server disabled
+              .ele('IPPool')
+                .ele('StartIP', ACS_CONFIG.network.dhcpStartIp).up()
+                .ele('EndIP', ACS_CONFIG.network.dhcpEndIp).up()
+                .ele('SubnetMask', ACS_CONFIG.network.subnetMask).up()
+                .ele('LeaseTime', ACS_CONFIG.network.dhcpLeaseTime).up()
+              .up()
+            .up()
+            .ele('LAN')
+              .ele('IPAddress', ACS_CONFIG.network.lanIp).up()
+              .ele('SubnetMask', ACS_CONFIG.network.subnetMask).up()
+            .up()
+          .up()
+        .up()
+        .ele('Time', timestamp).up()
+      .end({ pretty: true });
+
+    return config;
+  }
+
+  // Generate config untuk ZTE dengan WiFi OPEN
+  static generateZTEConfig(serialNumber, ipAddress) {
+    const timestamp = new Date().toISOString();
+    const serverUrl = `http://${ipAddress}:${PORT}/acs`;
     
-    connectedModems.set(deviceId, modemData);
+    const config = xmlbuilder.create('ZTE', { version: '1.0', encoding: 'UTF-8' })
+      .att('version', '1.0')
+      .ele('Object')
+        .att('name', 'Device')
+        .ele('Object')
+          .att('name', 'InternetGatewayDevice')
+          .ele('Object')
+            .att('name', 'ManagementServer')
+            .ele('Parameter')
+              .att('name', 'URL')
+              .att('value', serverUrl)
+            .up()
+            .ele('Parameter')
+              .att('name', 'Username')
+              .att('value', ACS_CONFIG.username)
+            .up()
+            .ele('Parameter')
+              .att('name', 'Password')
+              .att('value', ACS_CONFIG.password)
+            .up()
+            .ele('Parameter')
+              .att('name', 'PeriodicInformEnable')
+              .att('value', '1')
+            .up()
+            .ele('Parameter')
+              .att('name', 'PeriodicInformInterval')
+              .att('value', '3600')
+            .up()
+            .ele('Parameter')
+              .att('name', 'ConnectionRequestURL')
+              .att('value', ACS_CONFIG.connectionRequest.url)
+            .up()
+            .ele('Parameter')
+              .att('name', 'ConnectionRequestUsername')
+              .att('value', ACS_CONFIG.connectionRequest.username)
+            .up()
+            .ele('Parameter')
+              .att('name', 'ConnectionRequestPassword')
+              .att('value', ACS_CONFIG.connectionRequest.password)
+            .up()
+          .up()
+          .ele('Object')
+            .att('name', 'LANDevice')
+            .ele('Object')
+              .att('name', 'LANHostConfigManagement')
+              .ele('Parameter')
+                .att('name', 'DHCPServerEnable')
+                .att('value', '0') // DHCP Server disabled
+              .up()
+              .ele('Parameter')
+                .att('name', 'MinAddress')
+                .att('value', ACS_CONFIG.network.dhcpStartIp)
+              .up()
+              .ele('Parameter')
+                .att('name', 'MaxAddress')
+                .att('value', ACS_CONFIG.network.dhcpEndIp)
+              .up()
+              .ele('Parameter')
+                .att('name', 'SubnetMask')
+                .att('value', ACS_CONFIG.network.subnetMask)
+              .up()
+              .ele('Parameter')
+                .att('name', 'DHCPLeaseTime')
+                .att('value', ACS_CONFIG.network.dhcpLeaseTime)
+              .up()
+              .ele('Parameter')
+                .att('name', 'LANIPAddress')
+                .att('value', ACS_CONFIG.network.lanIp)
+              .up()
+            .up()
+          .up()
+          .ele('Object')
+            .att('name', 'WLANConfiguration')
+            .ele('Object')
+              .att('name', 'SSID1')
+              .ele('Parameter')
+                .att('name', 'SSID')
+                .att('value', ACS_CONFIG.wifi.ssid)
+              .up()
+              // WIFI OPEN CONFIGURATION
+              .ele('Parameter')
+                .att('name', 'BeaconType')
+                .att('value', 'Basic') // Basic untuk open network
+              .up()
+              .ele('Parameter')
+                .att('name', 'BasicEncryptionModes')
+                .att('value', 'None') // None untuk open network
+              .up()
+              .ele('Parameter')
+                .att('name', 'WPAAuthenticationMode')
+                .att('value', 'None')
+              .up()
+              .ele('Parameter')
+                .att('name', 'WPAEncryptionModes')
+                .att('value', 'None')
+              .up()
+              // NO PRE-SHARED KEY (open network)
+              .ele('Parameter')
+                .att('name', 'PreSharedKey')
+                .att('value', '')
+              .up()
+              .ele('Parameter')
+                .att('name', 'Enable')
+                .att('value', '1')
+              .up()
+            .up()
+          .up()
+        .up()
+      .up()
+      .ele('TimeStamp', timestamp).up()
+      .end({ pretty: true });
+
+    return config;
+  }
+
+  // Generate generic TR-069 Inform Response
+  static generateInformResponse(deviceInfo) {
+    const response = xmlbuilder.create('soap-env:Envelope', { version: '1.0', encoding: 'UTF-8' })
+      .att('xmlns:soap-env', 'http://schemas.xmlsoap.org/soap/envelope/')
+      .att('xmlns:soap-enc', 'http://schemas.xmlsoap.org/soap/encoding/')
+      .att('xmlns:xsi', 'http://www.w3.org/2001/XMLSchema-instance')
+      .att('xmlns:xsd', 'http://www.w3.org/2001/XMLSchema')
+      .att('xmlns:cwmp', 'urn:dslforum-org:cwmp-1-2')
+      .ele('soap-env:Header')
+        .ele('cwmp:ID', { 'soap-env:mustUnderstand': '1' }, 'ACS_INFORM_RESPONSE')
+      .up()
+      .ele('soap-env:Body')
+        .ele('cwmp:InformResponse')
+          .ele('MaxEnvelopes', '1')
+        .up()
+      .up()
+      .end({ pretty: true });
+
+    return response;
+  }
+
+  // Generate SetParameterValues untuk mengirim config ke device
+  static generateSetParameterValues(deviceInfo, deviceType) {
+    const timestamp = new Date().toISOString();
     
-    modemHistory.push({
-        ...modemData,
-        timestamp: new Date(),
-        action: 'inform'
+    let params = [];
+    
+    if (deviceType === 'huawei') {
+      params = [
+        { name: 'InternetGatewayDevice.ManagementServer.URL', value: `http://${deviceInfo.acsIp}:${PORT}/acs` },
+        { name: 'InternetGatewayDevice.ManagementServer.Username', value: ACS_CONFIG.username },
+        { name: 'InternetGatewayDevice.ManagementServer.Password', value: ACS_CONFIG.password },
+        { name: 'InternetGatewayDevice.ManagementServer.ConnectionRequestURL', value: ACS_CONFIG.connectionRequest.url },
+        { name: 'InternetGatewayDevice.ManagementServer.ConnectionRequestUsername', value: ACS_CONFIG.connectionRequest.username },
+        { name: 'InternetGatewayDevice.ManagementServer.ConnectionRequestPassword', value: ACS_CONFIG.connectionRequest.password },
+        { name: 'InternetGatewayDevice.ManagementServer.PeriodicInformEnable', value: '1' },
+        { name: 'InternetGatewayDevice.ManagementServer.PeriodicInformInterval', value: '3600' },
+        // WiFi Configuration - OPEN
+        { name: 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID', value: ACS_CONFIG.wifi.ssid },
+        { name: 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.Enable', value: '1' },
+        { name: 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.BeaconType', value: 'Basic' },
+        { name: 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.BasicEncryptionModes', value: 'None' },
+        // DHCP Disabled
+        { name: 'InternetGatewayDevice.LANDevice.1.LANHostConfigManagement.DHCPServerEnable', value: '0' }
+      ];
+    } else if (deviceType === 'zte') {
+      params = [
+        { name: 'InternetGatewayDevice.ManagementServer.URL', value: `http://${deviceInfo.acsIp}:${PORT}/acs` },
+        { name: 'InternetGatewayDevice.ManagementServer.Username', value: ACS_CONFIG.username },
+        { name: 'InternetGatewayDevice.ManagementServer.Password', value: ACS_CONFIG.password },
+        { name: 'InternetGatewayDevice.ManagementServer.ConnectionRequestURL', value: ACS_CONFIG.connectionRequest.url },
+        { name: 'InternetGatewayDevice.ManagementServer.ConnectionRequestUsername', value: ACS_CONFIG.connectionRequest.username },
+        { name: 'InternetGatewayDevice.ManagementServer.ConnectionRequestPassword', value: ACS_CONFIG.connectionRequest.password },
+        { name: 'InternetGatewayDevice.ManagementServer.PeriodicInformEnable', value: '1' },
+        { name: 'InternetGatewayDevice.ManagementServer.PeriodicInformInterval', value: '3600' },
+        // WiFi Configuration - OPEN
+        { name: 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID', value: ACS_CONFIG.wifi.ssid },
+        { name: 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.Enable', value: '1' },
+        { name: 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.BeaconType', value: 'Basic' },
+        { name: 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.BasicAuthenticationMode', value: 'None' },
+        { name: 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.BasicEncryptionModes', value: 'None' },
+        // DHCP Disabled
+        { name: 'InternetGatewayDevice.LANDevice.1.LANHostConfigManagement.DHCPServerEnable', value: '0' }
+      ];
+    }
+    
+    const response = xmlbuilder.create('soap-env:Envelope', { version: '1.0', encoding: 'UTF-8' })
+      .att('xmlns:soap-env', 'http://schemas.xmlsoap.org/soap/envelope/')
+      .att('xmlns:cwmp', 'urn:dslforum-org:cwmp-1-2')
+      .ele('soap-env:Header')
+        .ele('cwmp:ID', { 'soap-env:mustUnderstand': '1' }, 'SET_PARAM_VALUES')
+      .up()
+      .ele('soap-env:Body')
+        .ele('cwmp:SetParameterValues')
+          .ele('ParameterList', { 'soap-enc:arrayType': 'cwmp:ParameterValueStruct[' + params.length + ']' })
+            .ele('ParameterValueStruct', params.map(p => ({
+              Name: p.name,
+              Value: { _: p.value, $: { 'xsi:type': 'xsd:string' } }
+            })))
+          .up()
+          .ele('ParameterKey', 'acs_config')
+        .up()
+      .up()
+      .end({ pretty: true });
+
+    return response;
+  }
+
+  // Generate GetRPCMethods Response
+  static generateGetRPCMethodsResponse() {
+    return `<?xml version="1.0" encoding="UTF-8"?>
+<soap-env:Envelope xmlns:soap-env="http://schemas.xmlsoap.org/soap/envelope/" 
+                   xmlns:cwmp="urn:dslforum-org:cwmp-1-2">
+  <soap-env:Header>
+    <cwmp:ID soap-env:mustUnderstand="1">GetRPCMethodsResponse</cwmp:ID>
+  </soap-env:Header>
+  <soap-env:Body>
+    <cwmp:GetRPCMethodsResponse>
+      <MethodList>
+        <string>Inform</string>
+        <string>GetRPCMethods</string>
+        <string>TransferComplete</string>
+        <string>Download</string>
+        <string>SetParameterValues</string>
+        <string>GetParameterValues</string>
+        <string>Reboot</string>
+        <string>FactoryReset</string>
+      </MethodList>
+    </cwmp:GetRPCMethodsResponse>
+  </soap-env:Body>
+</soap-env:Envelope>`;
+  }
+
+  // Generate SetParameterValues Response
+  static generateSetParameterValuesResponse() {
+    return `<?xml version="1.0" encoding="UTF-8"?>
+<soap-env:Envelope xmlns:soap-env="http://schemas.xmlsoap.org/soap/envelope/" 
+                   xmlns:cwmp="urn:dslforum-org:cwmp-1-2">
+  <soap-env:Header>
+    <cwmp:ID soap-env:mustUnderstand="1">SetParameterValuesResponse</cwmp:ID>
+  </soap-env:Header>
+  <soap-env:Body>
+    <cwmp:SetParameterValuesResponse>
+      <Status>1</Status>
+    </cwmp:SetParameterValuesResponse>
+  </soap-env:Body>
+</soap-env:Envelope>`;
+  }
+}
+
+// ========== CONNECTION REQUEST HANDLER ==========
+// Endpoint untuk menerima Connection Request dari ACS ke CPE
+// Ini adalah endpoint yang akan dipanggil oleh ACS untuk mengirim perintah ke CPE
+app.post('/connection-request', (req, res) => {
+  console.log('📨 Received Connection Request from ACS');
+  
+  // Log semua headers
+  console.log('Headers:', req.headers);
+  console.log('Body:', req.body);
+  
+  // Terima Connection Request dan kirim response sederhana
+  res.set('Content-Type', 'text/xml');
+  res.send(`<?xml version="1.0" encoding="UTF-8"?>
+<soap-env:Envelope xmlns:soap-env="http://schemas.xmlsoap.org/soap/envelope/" 
+                   xmlns:cwmp="urn:dslforum-org:cwmp-1-2">
+  <soap-env:Body>
+    <cwmp:InformResponse>
+      <MaxEnvelopes>1</MaxEnvelopes>
+    </cwmp:InformResponse>
+  </soap-env:Body>
+</soap-env:Envelope>`);
+});
+
+// ========== HANDLE INFORM MESSAGE ==========
+async function handleInformMessage(informData, req, res) {
+  try {
+    const deviceInfo = {};
+    
+    // Extract device parameters
+    if (informData.ParameterList?.ParameterValueStruct) {
+      const params = Array.isArray(informData.ParameterList.ParameterValueStruct) 
+        ? informData.ParameterList.ParameterValueStruct 
+        : [informData.ParameterList.ParameterValueStruct];
+      
+      params.forEach(param => {
+        if (param.Name && param.Value) {
+          const name = param.Name._ || param.Name;
+          const value = param.Value._ || param.Value;
+          const key = name.split('.').pop();
+          deviceInfo[key] = value;
+        }
+      });
+    }
+
+    // Create device object
+    const device = new Device(deviceInfo);
+    const clientIp = req.ip || req.connection.remoteAddress || req.headers['x-forwarded-for'] || '127.0.0.1';
+    device.ipAddress = clientIp;
+    
+    // Store device
+    connectedDevices.set(device.serialNumber, {
+      device,
+      lastSeen: new Date(),
+      ip: clientIp,
+      type: device.getConfigType(),
+      headers: req.headers
     });
+
+    console.log(`\n📱 ========== DEVICE CONNECTED ==========`);
+    console.log(`📦 Manufacturer: ${device.manufacturer}`);
+    console.log(`🔢 Model: ${device.model}`);
+    console.log(`🔑 Serial: ${device.serialNumber}`);
+    console.log(`📍 IP: ${clientIp}`);
+    console.log(`🔧 Type: ${device.getConfigType()}`);
+    console.log(`📡 OUI: ${device.oui}`);
+    console.log(`=======================================\n`);
+
+    // Generate appropriate response
+    res.set('Content-Type', 'text/xml; charset="utf-8"');
+    const response = ConfigGenerator.generateInformResponse(deviceInfo);
+    res.send(response);
     
-    if (modemHistory.length > 1000) {
-        modemHistory.splice(0, modemHistory.length - 1000);
-    }
+    console.log(`✅ Sent InformResponse to ${device.serialNumber}`);
     
-    return modemData;
+    // Schedule SetParameterValues untuk mengirim konfigurasi
+    setTimeout(() => {
+      sendConfigurationToDevice(device, clientIp);
+    }, 2000);
+    
+  } catch (error) {
+    console.error('❌ Handle Inform Error:', error);
+    res.set('Content-Type', 'text/xml; charset="utf-8"');
+    res.send(ConfigGenerator.generateInformResponse({}));
+  }
 }
 
-function getVendorFromOUI(oui) {
-    const vendorMap = {
-        '0019C6': 'ZTE',
-        '00E0FC': 'Huawei',
-        '0016E4': 'Huawei',
-        'F8DFA8': 'ZTE',
-        '8C34FD': 'Huawei',
-        '4C1FCC': 'Huawei',
-        'B0F1A3': 'ZTE'
-    };
-    
-    return vendorMap[oui] || 'Unknown';
+// Fungsi untuk mengirim konfigurasi ke device
+function sendConfigurationToDevice(device, acsIp) {
+  console.log(`\n⚙️ Attempting to send configuration to ${device.serialNumber}`);
+  console.log(`Device Type: ${device.getConfigType()}`);
+  
+  // Coba kirim SetParameterValues ke device
+  // Dalam implementasi nyata, ACS akan mengirimkan perintah ini ke device
+  // Tapi karena kita tidak bisa mengontrol koneksi dari ACS ke CPE,
+  // kita hanya bisa menyiapkan response untuk device
+  
+  console.log(`📋 Configuration prepared for ${device.serialNumber}:`);
+  console.log(`  - SSID: ${ACS_CONFIG.wifi.ssid}`);
+  console.log(`  - Security: ${ACS_CONFIG.wifi.security}`);
+  console.log(`  - DHCP Server: ${ACS_CONFIG.network.dhcpEnabled ? 'Enabled' : 'Disabled'}`);
+  console.log(`  - ConnectionRequest URL: ${ACS_CONFIG.connectionRequest.url}`);
 }
 
-function generateCWMPResponse() {
-    return {
-        'soap:Envelope': {
-            '$': {
-                'xmlns:soap': 'http://schemas.xmlsoap.org/soap/envelope/',
-                'xmlns:xsd': 'http://www.w3.org/2001/XMLSchema',
-                'xmlns:xsi': 'http://www.w3.org/2001/XMLSchema-instance',
-                'xmlns:cwmp': 'urn:dslforum-org:cwmp-1-2'
-            },
-            'soap:Header': {},
-            'soap:Body': {
-                'cwmp:InformResponse': {
-                    'MaxEnvelopes': '1'
-                }
-            }
+// ========== MAIN ACS ENDPOINT ==========
+app.post('/acs', authenticate, async (req, res) => {
+  try {
+    const contentType = req.headers['content-type'] || '';
+    
+    if (contentType.includes('text/xml') || contentType.includes('application/xml')) {
+      const xmlData = req.body;
+      
+      console.log(`📨 Received XML from device (${xmlData.length} bytes)`);
+      
+      parser.parseString(xmlData, async (err, result) => {
+        if (err) {
+          console.error('❌ XML Parse Error:', err);
+          return res.status(400).send('Invalid XML');
         }
-    };
-}
 
-function createZTEConfig(deviceId) {
-    if (connectedModems.has(deviceId)) {
-        const modem = connectedModems.get(deviceId);
-        modem.configStatus = 'configuring';
-        modem.lastConfigAttempt = new Date();
-        connectedModems.set(deviceId, modem);
-    }
-    
-    return {
-        'soap:Envelope': {
-            '$': {
-                'xmlns:soap': 'http://schemas.xmlsoap.org/soap/envelope/',
-                'xmlns:xsd': 'http://www.w3.org/2001/XMLSchema',
-                'xmlns:xsi': 'http://www.w3.org/2001/XMLSchema-instance',
-                'xmlns:cwmp': 'urn:dslforum-org:cwmp-1-2'
-            },
-            'soap:Header': {},
-            'soap:Body': {
-                'cwmp:SetParameterValues': {
-                    'ParameterList': {
-                        'SOAP-ENC:Array': {
-                            '$': { 'SOAP-ENC:arrayType': 'cwmp:ParameterValueStruct[3]' },
-                            'item': [
-                                {
-                                    'Name': 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID',
-                                    'Value': { '_': 'Emmeril@Hotspot', '$': { 'type': 'xsd:string' } }
-                                },
-                                {
-                                    'Name': 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.BeaconType',
-                                    'Value': { '_': 'None', '$': { 'type': 'xsd:string' } }
-                                },
-                                {
-                                    'Name': 'InternetGatewayDevice.LANDevice.1.DHCPConfig.Enable',
-                                    'Value': { '_': '0', '$': { 'type': 'xsd:boolean' } }
-                                }
-                            ]
-                        }
-                    },
-                    'ParameterKey': 'config_zte_' + Date.now()
-                }
-            }
-        }
-    };
-}
-
-function createHuaweiConfig(deviceId) {
-    if (connectedModems.has(deviceId)) {
-        const modem = connectedModems.get(deviceId);
-        modem.configStatus = 'configuring';
-        modem.lastConfigAttempt = new Date();
-        connectedModems.set(deviceId, modem);
-    }
-    
-    return {
-        'soap:Envelope': {
-            '$': {
-                'xmlns:soap': 'http://schemas.xmlsoap.org/soap/envelope/',
-                'xmlns:xsd': 'http://www.w3.org/2001/XMLSchema',
-                'xmlns:xsi': 'http://www.w3.org/2001/XMLSchema-instance',
-                'xmlns:cwmp': 'urn:dslforum-org:cwmp-1-2'
-            },
-            'soap:Header': {},
-            'soap:Body': {
-                'cwmp:SetParameterValues': {
-                    'ParameterList': {
-                        'SOAP-ENC:Array': {
-                            '$': { 'SOAP-ENC:arrayType': 'cwmp:ParameterValueStruct[4]' },
-                            'item': [
-                                {
-                                    'Name': 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSID',
-                                    'Value': { '_': 'Emmeril@Hotspot', '$': { 'type': 'xsd:string' } }
-                                },
-                                {
-                                    'Name': 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.BeaconType',
-                                    'Value': { '_': 'None', '$': { 'type': 'xsd:string' } }
-                                },
-                                {
-                                    'Name': 'InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.WPAEncryptionModes',
-                                    'Value': { '_': 'None', '$': { 'type': 'xsd:string' } }
-                                },
-                                {
-                                    'Name': 'InternetGatewayDevice.LANDevice.1.DHCPConfig.Enable',
-                                    'Value': { '_': 'false', '$': { 'type': 'xsd:boolean' } }
-                                }
-                            ]
-                        }
-                    },
-                    'ParameterKey': 'config_huawei_' + Date.now()
-                }
-            }
-        }
-    };
-}
-
-// Endpoint ACS (TR-069)
-app.post('/acs', async (req, res) => {
-    try {
-        const clientIP = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
-        const xml = await xmlParser.parseStringPromise(req.body);
-        const cwmpMessage = xml['soap:Envelope']?.['soap:Body'];
+        // Extract SOAP Body
+        const soapEnvelope = result['soap-env:Envelope'] || result['SOAP-ENV:Envelope'] || result;
+        const soapBody = soapEnvelope['soap-env:Body'] || soapEnvelope['SOAP-ENV:Body'] || soapEnvelope;
         
-        if (!cwmpMessage) {
-            throw new Error('Invalid CWMP message');
+        if (soapBody?.Inform) {
+          // Handle Inform message from device
+          console.log('📋 Received Inform message');
+          await handleInformMessage(soapBody.Inform, req, res);
+        } else if (soapBody?.GetRPCMethods) {
+          // Handle GetRPCMethods
+          console.log('📋 Received GetRPCMethods');
+          res.set('Content-Type', 'text/xml; charset="utf-8"');
+          res.send(ConfigGenerator.generateGetRPCMethodsResponse());
+        } else if (soapBody?.SetParameterValuesResponse) {
+          // Handle SetParameterValuesResponse dari device
+          console.log('✅ Received SetParameterValuesResponse');
+          res.set('Content-Type', 'text/xml; charset="utf-8"');
+          res.send(`<?xml version="1.0"?>
+<soap-env:Envelope xmlns:soap-env="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap-env:Body>
+    <cwmp:TransferComplete/>
+  </soap-env:Body>
+</soap-env:Envelope>`);
+        } else {
+          // Unknown message
+          const messageType = Object.keys(soapBody || {})[0];
+          console.log('❓ Unknown message type:', messageType);
+          res.set('Content-Type', 'text/xml; charset="utf-8"');
+          res.send(ConfigGenerator.generateInformResponse({}));
         }
-
-        let response;
-        
-        if (cwmpMessage.Inform) {
-            const deviceId = cwmpMessage.Inform?.DeviceId?.SerialNumber?._ || 'unknown';
-            const deviceInfo = cwmpMessage.Inform?.DeviceId || {};
-            
-            console.log(`Device connected: ${deviceId} from ${clientIP}`);
-            
-            const modemData = saveModemData(deviceInfo, clientIP);
-            
-            response = generateCWMPResponse();
-            
-            const oui = deviceInfo.OUI?._ || '';
-            const productClass = deviceInfo.ProductClass?._ || '';
-            
-            if (oui.includes('0019C6') || productClass.toLowerCase().includes('zte')) {
-                console.log(`Sending ZTE configuration to ${deviceId}...`);
-                modemData.vendor = 'ZTE';
-                response = createZTEConfig(deviceId);
-            } else if (oui.includes('00E0FC') || productClass.toLowerCase().includes('huawei')) {
-                console.log(`Sending Huawei configuration to ${deviceId}...`);
-                modemData.vendor = 'Huawei';
-                response = createHuaweiConfig(deviceId);
-            }
-            
-            connectedModems.set(deviceId, modemData);
-        }
-        else if (cwmpMessage.GetParameterValuesResponse) {
-            console.log('Received GetParameterValuesResponse');
-            response = generateCWMPResponse();
-        }
-        else if (cwmpMessage.SetParameterValuesResponse) {
-            const status = cwmpMessage.SetParameterValuesResponse?.Status?._ === '0' ? 'Success' : 'Failed';
-            console.log(`Configuration applied: ${status}`);
-            response = generateCWMPResponse();
-        }
-        else {
-            response = generateCWMPResponse();
-        }
-
-        res.set('Content-Type', 'text/xml');
-        res.send(xmlBuilder.buildObject(response));
-        
-    } catch (error) {
-        console.error('Error processing request:', error);
-        res.status(500).send('Internal Server Error');
-    }
-});
-
-// API endpoints (sama seperti sebelumnya)
-app.get('/api/modems', dashboardAuth, (req, res) => {
-    const modemsArray = Array.from(connectedModems.values());
-    
-    const stats = {
-        total: modemsArray.length,
-        connected: modemsArray.filter(m => m.status === 'connected').length,
-        zte: modemsArray.filter(m => m.vendor === 'ZTE').length,
-        huawei: modemsArray.filter(m => m.vendor === 'Huawei').length,
-        unknownVendor: modemsArray.filter(m => m.vendor === 'Unknown').length
-    };
-    
-    res.json({
-        success: true,
-        stats: stats,
-        modems: modemsArray,
-        timestamp: new Date()
-    });
-});
-
-app.get('/api/history', dashboardAuth, (req, res) => {
-    const limit = parseInt(req.query.limit) || 50;
-    const recentHistory = modemHistory.slice(-limit).reverse();
-    
-    res.json({
-        success: true,
-        history: recentHistory,
-        total: modemHistory.length
-    });
-});
-
-app.delete('/api/modems/:id', dashboardAuth, (req, res) => {
-    const deviceId = req.params.id;
-    
-    if (connectedModems.has(deviceId)) {
-        connectedModems.delete(deviceId);
-        res.json({
-            success: true,
-            message: `Modem ${deviceId} removed`
-        });
+      });
     } else {
-        res.status(404).json({
-            success: false,
-            message: 'Modem not found'
-        });
+      console.log('❌ Unsupported content type:', contentType);
+      res.status(400).send('Unsupported content type');
     }
+  } catch (error) {
+    console.error('❌ ACS Error:', error);
+    res.status(500).send('Internal Server Error');
+  }
 });
 
-// Dashboard admin dengan tampilan mobile-friendly
-app.get('/dashboard', dashboardAuth, (req, res) => {
-    const modemsArray = Array.from(connectedModems.values());
-    const stats = {
-        total: modemsArray.length,
-        connected: modemsArray.filter(m => m.status === 'connected').length,
-        zte: modemsArray.filter(m => m.vendor === 'ZTE').length,
-        huawei: modemsArray.filter(m => m.vendor === 'Huawei').length,
-        unknown: modemsArray.filter(m => m.vendor === 'Unknown').length
-    };
+// ========== ROUTES ==========
+
+// Download configuration file
+app.get('/acs/config/:vendor/:serial', authenticate, (req, res) => {
+  const { vendor, serial } = req.params;
+  const clientIp = req.ip || 'localhost';
+  
+  let config;
+  let filename;
+  let contentType;
+
+  switch(vendor.toLowerCase()) {
+    case 'huawei':
+      config = ConfigGenerator.generateHuaweiConfig(serial, clientIp);
+      filename = `huawei_config_${serial}.xml`;
+      contentType = 'application/xml';
+      console.log(`⬇️  Download Huawei config for ${serial}`);
+      break;
     
-    // HTML Dashboard yang sudah dioptimalkan untuk mobile
-    const html = `
+    case 'zte':
+      config = ConfigGenerator.generateZTEConfig(serial, clientIp);
+      filename = `zte_config_${serial}.cfg`;
+      contentType = 'text/xml';
+      console.log(`⬇️  Download ZTE config for ${serial}`);
+      break;
+    
+    default:
+      console.log(`❌ Vendor tidak didukung: ${vendor}`);
+      return res.status(400).send('Vendor tidak didukung');
+  }
+
+  res.set('Content-Type', contentType);
+  res.set('Content-Disposition', `attachment; filename="${filename}"`);
+  res.send(config);
+});
+
+// Test endpoint untuk melihat config yang dihasilkan
+app.get('/acs/test/:vendor', (req, res) => {
+  const { vendor } = req.params;
+  const testSerial = 'TEST' + Date.now().toString().slice(-8);
+  const clientIp = req.ip || 'localhost';
+  
+  let config;
+  let title;
+
+  switch(vendor.toLowerCase()) {
+    case 'huawei':
+      config = ConfigGenerator.generateHuaweiConfig(testSerial, clientIp);
+      title = 'Huawei Configuration';
+      break;
+    
+    case 'zte':
+      config = ConfigGenerator.generateZTEConfig(testSerial, clientIp);
+      title = 'ZTE Configuration';
+      break;
+    
+    default:
+      return res.status(400).send('Vendor tidak didukung');
+  }
+
+  res.send(`
     <!DOCTYPE html>
-    <html lang="en">
+    <html>
     <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0">
-        <title>ACS Dashboard</title>
-        <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
-        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.8.1/font/bootstrap-icons.css">
-        <style>
-            :root {
-                --primary-color: #4361ee;
-                --secondary-color: #3a0ca3;
-                --success-color: #4cc9f0;
-                --warning-color: #f72585;
-                --dark-color: #212529;
-                --light-color: #f8f9fa;
-                --card-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
-                --card-radius: 12px;
-            }
-            
-            body { 
-                background-color: #f8fafc;
-                font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-                padding-bottom: 20px;
-            }
-            
-            .navbar-brand {
-                font-weight: 600;
-                font-size: 1.1rem;
-            }
-            
-            /* Stats Cards - Mobile Optimized */
-            .stats-container {
-                padding: 0 5px;
-            }
-            
-            .stat-card {
-                border-radius: var(--card-radius);
-                border: none;
-                box-shadow: var(--card-shadow);
-                margin-bottom: 12px;
-                transition: all 0.3s ease;
-                overflow: hidden;
-                min-height: 120px;
-                display: flex;
-                flex-direction: column;
-                justify-content: center;
-            }
-            
-            .stat-card:hover {
-                transform: translateY(-3px);
-                box-shadow: 0 6px 12px rgba(0, 0, 0, 0.15);
-            }
-            
-            .stat-card .card-body {
-                padding: 20px 15px;
-                position: relative;
-            }
-            
-            .stat-icon {
-                position: absolute;
-                right: 15px;
-                top: 50%;
-                transform: translateY(-50%);
-                opacity: 0.8;
-                font-size: 2.2rem;
-            }
-            
-            .stat-number {
-                font-size: 1.8rem;
-                font-weight: 700;
-                margin-bottom: 5px;
-                line-height: 1.2;
-            }
-            
-            .stat-label {
-                font-size: 0.85rem;
-                color: rgba(255, 255, 255, 0.9);
-                font-weight: 500;
-                letter-spacing: 0.3px;
-            }
-            
-            /* Color variants */
-            .stat-total {
-                background: linear-gradient(135deg, var(--primary-color), var(--secondary-color));
-                color: white;
-            }
-            
-            .stat-connected {
-                background: linear-gradient(135deg, #10b981, #059669);
-                color: white;
-            }
-            
-            .stat-zte {
-                background: linear-gradient(135deg, #0ea5e9, #0284c7);
-                color: white;
-            }
-            
-            .stat-huawei {
-                background: linear-gradient(135deg, #f59e0b, #d97706);
-                color: white;
-            }
-            
-            .stat-unknown {
-                background: linear-gradient(135deg, #6b7280, #4b5563);
-                color: white;
-            }
-            
-            /* Main content card */
-            .main-card {
-                border-radius: var(--card-radius);
-                border: none;
-                box-shadow: var(--card-shadow);
-                margin-top: 10px;
-            }
-            
-            .card-header {
-                background-color: white;
-                border-bottom: 1px solid #e5e7eb;
-                padding: 18px 20px;
-                border-radius: var(--card-radius) var(--card-radius) 0 0 !important;
-            }
-            
-            .card-header h5 {
-                font-weight: 600;
-                color: var(--dark-color);
-                font-size: 1.1rem;
-                margin: 0;
-            }
-            
-            /* Table responsive */
-            .table-responsive {
-                border-radius: 0 0 var(--card-radius) var(--card-radius);
-                max-height: 500px;
-                overflow-y: auto;
-            }
-            
-            .table {
-                margin-bottom: 0;
-                font-size: 0.9rem;
-            }
-            
-            .table thead th {
-                background-color: #f9fafb;
-                border-bottom-width: 2px;
-                font-weight: 600;
-                color: #374151;
-                padding: 12px 15px;
-                position: sticky;
-                top: 0;
-                z-index: 10;
-            }
-            
-            .table tbody td {
-                padding: 12px 15px;
-                vertical-align: middle;
-                border-color: #f3f4f6;
-            }
-            
-            .table tbody tr:hover {
-                background-color: #f9fafb;
-            }
-            
-            /* Badges */
-            .badge-vendor {
-                font-size: 0.75rem;
-                padding: 4px 10px;
-                font-weight: 500;
-                border-radius: 20px;
-            }
-            
-            .badge-zte {
-                background-color: rgba(14, 165, 233, 0.1);
-                color: #0284c7;
-                border: 1px solid rgba(14, 165, 233, 0.2);
-            }
-            
-            .badge-huawei {
-                background-color: rgba(245, 158, 11, 0.1);
-                color: #d97706;
-                border: 1px solid rgba(245, 158, 11, 0.2);
-            }
-            
-            .badge-unknown {
-                background-color: rgba(107, 114, 128, 0.1);
-                color: #6b7280;
-                border: 1px solid rgba(107, 114, 128, 0.2);
-            }
-            
-            /* Status indicators */
-            .status-connected {
-                color: #10b981;
-                font-weight: 500;
-                font-size: 0.85rem;
-            }
-            
-            .status-connected i {
-                font-size: 0.7rem;
-                margin-right: 5px;
-            }
-            
-            /* Buttons */
-            .btn-sm {
-                padding: 4px 10px;
-                font-size: 0.85rem;
-                border-radius: 6px;
-            }
-            
-            .btn-refresh {
-                background-color: var(--primary-color);
-                border-color: var(--primary-color);
-                color: white;
-                font-weight: 500;
-                padding: 8px 16px;
-                font-size: 0.9rem;
-            }
-            
-            .btn-refresh:hover {
-                background-color: var(--secondary-color);
-                border-color: var(--secondary-color);
-                color: white;
-            }
-            
-            /* Config card */
-            .config-card {
-                background: linear-gradient(135deg, #f8fafc, #f1f5f9);
-                border: 1px solid #e2e8f0;
-            }
-            
-            /* Empty state */
-            .empty-state {
-                padding: 40px 20px;
-                text-align: center;
-                color: #9ca3af;
-            }
-            
-            .empty-state i {
-                font-size: 3rem;
-                margin-bottom: 15px;
-                opacity: 0.5;
-            }
-            
-            /* Responsive adjustments */
-            @media (max-width: 576px) {
-                .container {
-                    padding-left: 10px;
-                    padding-right: 10px;
-                }
-                
-                .stat-card {
-                    min-height: 110px;
-                }
-                
-                .stat-number {
-                    font-size: 1.6rem;
-                }
-                
-                .stat-icon {
-                    font-size: 1.8rem;
-                }
-                
-                .table th, .table td {
-                    padding: 10px 8px;
-                    font-size: 0.85rem;
-                }
-                
-                .btn-refresh {
-                    padding: 6px 12px;
-                    font-size: 0.85rem;
-                }
-            }
-            
-            @media (min-width: 768px) {
-                .stats-container {
-                    padding: 0 10px;
-                }
-                
-                .stat-card {
-                    min-height: 130px;
-                }
-                
-                .stat-number {
-                    font-size: 2rem;
-                }
-                
-                .stat-icon {
-                    font-size: 2.5rem;
-                }
-            }
-            
-            /* Scrollbar styling */
-            .table-responsive::-webkit-scrollbar {
-                width: 6px;
-                height: 6px;
-            }
-            
-            .table-responsive::-webkit-scrollbar-track {
-                background: #f1f1f1;
-                border-radius: 10px;
-            }
-            
-            .table-responsive::-webkit-scrollbar-thumb {
-                background: #c1c1c1;
-                border-radius: 10px;
-            }
-            
-            .table-responsive::-webkit-scrollbar-thumb:hover {
-                background: #a1a1a1;
-            }
-        </style>
+      <meta charset="UTF-8">
+      <title>ACS Test - ${title}</title>
+      <style>
+        body { font-family: Arial, sans-serif; margin: 20px; }
+        pre { background: #f5f5f5; padding: 15px; border-radius: 5px; overflow-x: auto; font-size: 12px; }
+        .info-box { background: #e7f3ff; padding: 15px; border-left: 4px solid #007bff; margin: 10px 0; }
+        .btn { display: inline-block; padding: 10px 15px; background: #007bff; color: white; text-decoration: none; border-radius: 5px; margin: 5px; }
+        .btn:hover { background: #0056b3; }
+        .btn-download { background: #28a745; }
+        .btn-download:hover { background: #218838; }
+        .credential { background: #fff3cd; padding: 10px; border-left: 4px solid #ffc107; margin: 10px 0; }
+        table { border-collapse: collapse; width: 100%; margin: 10px 0; }
+        th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+        th { background-color: #f2f2f2; }
+        .warning { background: #fff3cd; color: #856404; padding: 10px; border-left: 4px solid #ffc107; }
+      </style>
     </head>
     <body>
-        <nav class="navbar navbar-dark bg-dark shadow-sm">
-            <div class="container-fluid">
-                <span class="navbar-brand mb-0">
-                    <i class="bi bi-router me-2"></i>ACS Dashboard
-                </span>
-                <span class="text-light d-none d-md-block">
-                    <small><i class="bi bi-clock me-1"></i>${new Date().toLocaleString()}</small>
-                </span>
-            </div>
-        </nav>
-        
-        <div class="container mt-3">
-            <!-- Header dengan stats -->
-            <div class="d-flex justify-content-between align-items-center mb-3">
-                <h5 class="mb-0 d-none d-md-block">Dashboard Overview</h5>
-                <div class="d-flex align-items-center">
-                    <small class="text-muted me-3 d-none d-md-block">Auto-refresh: 30s</small>
-                    <button class="btn btn-refresh btn-sm" onclick="refreshData()">
-                        <i class="bi bi-arrow-clockwise me-1"></i>Refresh
-                    </button>
-                </div>
-            </div>
-            
-            <!-- Stats Cards Grid - Mobile Optimized -->
-            <div class="row g-2 g-md-3 stats-container">
-                <div class="col-6 col-sm-4 col-lg">
-                    <div class="card stat-card stat-total">
-                        <div class="card-body">
-                            <div class="stat-number">${stats.total}</div>
-                            <div class="stat-label">TOTAL MODEMS</div>
-                            <i class="bi bi-router-fill stat-icon"></i>
-                        </div>
-                    </div>
-                </div>
-                <div class="col-6 col-sm-4 col-lg">
-                    <div class="card stat-card stat-connected">
-                        <div class="card-body">
-                            <div class="stat-number">${stats.connected}</div>
-                            <div class="stat-label">CONNECTED</div>
-                            <i class="bi bi-wifi stat-icon"></i>
-                        </div>
-                    </div>
-                </div>
-                <div class="col-6 col-sm-4 col-lg">
-                    <div class="card stat-card stat-zte">
-                        <div class="card-body">
-                            <div class="stat-number">${stats.zte}</div>
-                            <div class="stat-label">ZTE MODEMS</div>
-                            <i class="bi bi-device-ssd stat-icon"></i>
-                        </div>
-                    </div>
-                </div>
-                <div class="col-6 col-sm-4 col-lg">
-                    <div class="card stat-card stat-huawei">
-                        <div class="card-body">
-                            <div class="stat-number">${stats.huawei}</div>
-                            <div class="stat-label">HUAWEI MODEMS</div>
-                            <i class="bi bi-hdd-network stat-icon"></i>
-                        </div>
-                    </div>
-                </div>
-                <div class="col-6 col-sm-4 col-lg">
-                    <div class="card stat-card stat-unknown">
-                        <div class="card-body">
-                            <div class="stat-number">${stats.unknown}</div>
-                            <div class="stat-label">UNKNOWN</div>
-                            <i class="bi bi-question-circle stat-icon"></i>
-                        </div>
-                    </div>
-                </div>
-            </div>
-            
-            <!-- Modems Table -->
-            <div class="card main-card mt-3">
-                <div class="card-header d-flex justify-content-between align-items-center">
-                    <h5 class="mb-0">
-                        <i class="bi bi-list-ul me-2"></i>Connected Modems
-                        <span class="badge bg-secondary ms-2">${modemsArray.length}</span>
-                    </h5>
-                    <div class="d-flex align-items-center">
-                        <span class="text-muted me-2 d-none d-sm-block">Last update: ${new Date().toLocaleTimeString()}</span>
-                    </div>
-                </div>
-                <div class="table-responsive">
-                    <table class="table table-hover mb-0">
-                        <thead>
-                            <tr>
-                                <th width="50">#</th>
-                                <th>Serial Number</th>
-                                <th>Vendor</th>
-                                <th class="d-none d-md-table-cell">IP Address</th>
-                                <th>Last Seen</th>
-                                <th class="d-none d-sm-table-cell">Connections</th>
-                                <th>Status</th>
-                                <th width="100">Actions</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            ${modemsArray.length > 0 ? modemsArray.map((modem, index) => `
-                            <tr>
-                                <td class="fw-bold">${index + 1}</td>
-                                <td>
-                                    <div class="d-flex flex-column">
-                                        <code class="text-primary" style="font-size: 0.85rem;">${modem.serialNumber.substring(0, 12)}${modem.serialNumber.length > 12 ? '...' : ''}</code>
-                                        <small class="text-muted d-md-none">${modem.ipAddress}</small>
-                                    </div>
-                                </td>
-                                <td>
-                                    <span class="badge badge-vendor ${modem.vendor === 'ZTE' ? 'badge-zte' : modem.vendor === 'Huawei' ? 'badge-huawei' : 'badge-unknown'}">
-                                        ${modem.vendor}
-                                    </span>
-                                </td>
-                                <td class="d-none d-md-table-cell">
-                                    <span class="text-muted">${modem.ipAddress}</span>
-                                </td>
-                                <td>
-                                    <small>${new Date(modem.lastSeen).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}</small>
-                                    <br>
-                                    <small class="text-muted">${new Date(modem.lastSeen).toLocaleDateString()}</small>
-                                </td>
-                                <td class="d-none d-sm-table-cell">
-                                    <span class="badge bg-light text-dark border">${modem.connectionCount}</span>
-                                </td>
-                                <td>
-                                    <span class="status-connected">
-                                        <i class="bi bi-circle-fill"></i>Online
-                                    </span>
-                                </td>
-                                <td>
-                                    <div class="btn-group btn-group-sm" role="group">
-                                        <button type="button" class="btn btn-outline-info" onclick="viewDetails('${modem.serialNumber}')" title="View Details">
-                                            <i class="bi bi-eye"></i>
-                                        </button>
-                                        <button type="button" class="btn btn-outline-danger" onclick="removeModem('${modem.serialNumber}')" title="Remove">
-                                            <i class="bi bi-trash"></i>
-                                        </button>
-                                    </div>
-                                </td>
-                            </tr>
-                            `).join('') : `
-                            <tr>
-                                <td colspan="8">
-                                    <div class="empty-state">
-                                        <i class="bi bi-inbox"></i>
-                                        <h6 class="mt-2 mb-1">No Modems Connected</h6>
-                                        <p class="mb-0" style="font-size: 0.9rem;">Waiting for modem connections...</p>
-                                    </div>
-                                </td>
-                            </tr>
-                            `}
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-            
-            <!-- Configuration Info -->
-            <div class="row mt-3">
-                <div class="col-md-6 mb-3">
-                    <div class="card config-card h-100">
-                        <div class="card-body">
-                            <h6 class="card-title mb-3">
-                                <i class="bi bi-gear me-2"></i>ACS Configuration
-                            </h6>
-                            <ul class="list-unstyled mb-0">
-                                <li class="mb-2">
-                                    <small><strong>ACS URL:</strong></small><br>
-                                    <code style="font-size: 0.8rem;">http://${ACS_CONFIG.username}:${ACS_CONFIG.password}@[SERVER]:${ACS_CONFIG.port}/acs</code>
-                                </li>
-                                <li class="mb-2">
-                                    <small><strong>Dashboard:</strong></small><br>
-                                    <code style="font-size: 0.8rem;">http://[SERVER]:${ACS_CONFIG.dashboardPort}/dashboard</code>
-                                </li>
-                                <li>
-                                    <small><strong>Username:</strong> ${ACS_CONFIG.username}</small><br>
-                                    <small><strong>Password:</strong> ${ACS_CONFIG.password}</small>
-                                </li>
-                            </ul>
-                        </div>
-                    </div>
-                </div>
-                <div class="col-md-6 mb-3">
-                    <div class="card config-card h-100">
-                        <div class="card-body">
-                            <h6 class="card-title mb-3">
-                                <i class="bi bi-broadcast me-2"></i>Applied Settings
-                            </h6>
-                            <div class="row">
-                                <div class="col-6 mb-2">
-                                    <div class="d-flex align-items-center">
-                                        <i class="bi bi-wifi text-primary me-2"></i>
-                                        <div>
-                                            <small class="d-block text-muted">SSID</small>
-                                            <strong class="d-block">Emmeril@Hotspot</strong>
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="col-6 mb-2">
-                                    <div class="d-flex align-items-center">
-                                        <i class="bi bi-shield text-warning me-2"></i>
-                                        <div>
-                                            <small class="d-block text-muted">Security</small>
-                                            <strong class="d-block">Open</strong>
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="col-6">
-                                    <div class="d-flex align-items-center">
-                                        <i class="bi bi-hdd-stack text-success me-2"></i>
-                                        <div>
-                                            <small class="d-block text-muted">DHCP</small>
-                                            <strong class="d-block">Disabled</strong>
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="col-6">
-                                    <div class="d-flex align-items-center">
-                                        <i class="bi bi-pc-display text-info me-2"></i>
-                                        <div>
-                                            <small class="d-block text-muted">Vendors</small>
-                                            <strong class="d-block">ZTE & Huawei</strong>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </div>
-            
-            <!-- Footer -->
-            <div class="text-center mt-4 mb-3">
-                <small class="text-muted">
-                    ACS Server v1.0 • ${new Date().getFullYear()} • Auto-refresh in <span id="countdown">30</span>s
-                </small>
-            </div>
-        </div>
-
-        <script>
-            // Refresh functions
-            function refreshData() {
-                location.reload();
-            }
-            
-            function viewDetails(serial) {
-                alert('Viewing details for: ' + serial + '\\n\\nFull functionality would show detailed modem information.');
-            }
-            
-            function removeModem(serial) {
-                if (confirm('Are you sure you want to remove modem:\\n' + serial + '?')) {
-                    fetch('/api/modems/' + encodeURIComponent(serial), {
-                        method: 'DELETE',
-                        headers: {
-                            'Authorization': 'Basic ' + btoa('${ACS_CONFIG.username}:${ACS_CONFIG.password}')
-                        }
-                    })
-                    .then(response => response.json())
-                    .then(data => {
-                        if (data.success) {
-                            showToast('Modem removed successfully', 'success');
-                            setTimeout(refreshData, 1000);
-                        } else {
-                            showToast('Error: ' + data.message, 'danger');
-                        }
-                    })
-                    .catch(error => {
-                        console.error('Error:', error);
-                        showToast('Error removing modem', 'danger');
-                    });
-                }
-            }
-            
-            function showToast(message, type) {
-                // Simple toast notification
-                const toast = document.createElement('div');
-                toast.className = \`position-fixed bottom-0 end-0 m-3 p-3 bg-\${type === 'success' ? 'success' : 'danger'} text-white rounded shadow\`;
-                toast.style.zIndex = '9999';
-                toast.innerHTML = \`
-                    <div class="d-flex align-items-center">
-                        <i class="bi \${type === 'success' ? 'bi-check-circle' : 'bi-exclamation-circle'} me-2\"></i>
-                        <span>\${message}</span>
-                    </div>
-                \`;
-                document.body.appendChild(toast);
-                setTimeout(() => toast.remove(), 3000);
-            }
-            
-            // Auto-refresh countdown
-            let countdown = 30;
-            const countdownElement = document.getElementById('countdown');
-            
-            const countdownInterval = setInterval(() => {
-                countdown--;
-                if (countdownElement) {
-                    countdownElement.textContent = countdown;
-                }
-                if (countdown <= 0) {
-                    clearInterval(countdownInterval);
-                    refreshData();
-                }
-            }, 1000);
-            
-            // Auto-refresh every 30 seconds
-            setTimeout(refreshData, 30000);
-            
-            // Handle back button and prevent form submission
-            document.addEventListener('keydown', function(e) {
-                if (e.key === 'F5' || (e.ctrlKey && e.key === 'r')) {
-                    e.preventDefault();
-                    refreshData();
-                }
-            });
-        </script>
+      <h1>${title}</h1>
+      
+      <div class="info-box">
+        <h3>📋 Device Information</h3>
+        <table>
+          <tr><th>Serial Number</th><td>${testSerial}</td></tr>
+          <tr><th>Vendor</th><td>${vendor}</td></tr>
+          <tr><th>ACS Server URL</th><td>http://${clientIp}:${PORT}/acs</td></tr>
+          <tr><th>SSID</th><td>${ACS_CONFIG.wifi.ssid}</td></tr>
+          <tr><th>WiFi Security</th><td>${ACS_CONFIG.wifi.security} (OPEN NETWORK)</td></tr>
+          <tr><th>DHCP Server</th><td>Disabled</td></tr>
+        </table>
+      </div>
+      
+      <div class="warning">
+        <h3>⚠️ PERHATIAN: WiFi OPEN NETWORK</h3>
+        <p>Konfigurasi ini membuat WiFi <strong>TANPA KEAMANAN</strong> (open network).</p>
+        <p>Siapa saja dapat terhubung ke WiFi tanpa password.</p>
+      </div>
+      
+      <div class="credential">
+        <h3>🔐 ACS Authentication Credentials</h3>
+        <table>
+          <tr><th>ACS Username</th><td>${ACS_CONFIG.username}</td></tr>
+          <tr><th>ACS Password</th><td>${ACS_CONFIG.password}</td></tr>
+          <tr><th>ConnectionRequest URL</th><td>${ACS_CONFIG.connectionRequest.url}</td></tr>
+          <tr><th>ConnectionRequest Username</th><td>${ACS_CONFIG.connectionRequest.username}</td></tr>
+          <tr><th>ConnectionRequest Password</th><td>${ACS_CONFIG.connectionRequest.password}</td></tr>
+        </table>
+        <p><strong>Note:</strong> ConnectionRequest URL biasanya fixed di ONT/ONU dan tidak bisa diubah</p>
+      </div>
+      
+      <div>
+        <a class="btn btn-download" href="/acs/config/${vendor}/${testSerial}">📥 Download Config File</a>
+        <a class="btn" href="/">🏠 Back to Home</a>
+      </div>
+      
+      <h3>XML Configuration Preview:</h3>
+      <pre>${config.substring(0, 3000)}${config.length > 3000 ? '... [TRUNCATED]' : ''}</pre>
     </body>
     </html>
-    `;
-    
-    res.send(html);
+  `);
 });
 
-app.get('/', (req, res) => {
-    res.redirect('/dashboard');
-});
+// List connected devices
+app.get('/acs/devices', (req, res) => {
+  const devices = Array.from(connectedDevices.values()).map(d => ({
+    serial: d.device.serialNumber,
+    manufacturer: d.device.manufacturer,
+    model: d.device.model,
+    ip: d.ip,
+    type: d.type,
+    lastSeen: d.lastSeen.toLocaleString(),
+    connectionRequestUrl: ACS_CONFIG.connectionRequest.url
+  }));
 
-app.get('/status', (req, res) => {
-    const modemsArray = Array.from(connectedModems.values());
-    
-    res.json({
-        status: 'ACS Server Running',
-        ports: {
-            acs: ACS_CONFIG.port,
-            dashboard: ACS_CONFIG.dashboardPort
-        },
-        connected_modems: modemsArray.length,
+  res.json({
+    server: {
+      name: ACS_CONFIG.serverName,
+      port: PORT,
+      acsUrl: `http://${req.hostname}:${PORT}/acs`,
+      connectionRequestUrl: ACS_CONFIG.connectionRequest.url,
+      credentials: {
         username: ACS_CONFIG.username,
-        config: {
-            ssid: 'Emmeril@Hotspot',
-            security: 'open (no password)',
-            dhcp: 'disabled'
-        }
-    });
+        password: '********'
+      },
+      wifi: {
+        ssid: ACS_CONFIG.wifi.ssid,
+        security: ACS_CONFIG.wifi.security,
+        dhcp: ACS_CONFIG.network.dhcpEnabled ? 'Enabled' : 'Disabled'
+      },
+      uptime: process.uptime().toFixed(2) + ' seconds'
+    },
+    count: devices.length,
+    devices: devices
+  });
 });
 
-// Jalankan server
-const acsServer = app.listen(ACS_CONFIG.port, () => {
-    console.log(`ACS Server running on port ${ACS_CONFIG.port}`);
-    console.log(`ACS Endpoint: http://${ACS_CONFIG.username}:${ACS_CONFIG.password}@localhost:${ACS_CONFIG.port}/acs`);
+// Test endpoint untuk connection request
+app.get('/acs/test-connection-request', (req, res) => {
+  res.send(`
+    <!DOCTYPE html>
+    <html>
+    <head><title>Test Connection Request</title></head>
+    <body>
+      <h1>Test Connection Request</h1>
+      <p>Endpoint untuk menerima Connection Request dari ACS: <code>${ACS_CONFIG.connectionRequest.url}</code></p>
+      <p>Endpoint ini diimplementasikan di: <code>http://${req.hostname}:${PORT}/connection-request</code></p>
+      <p><strong>Note:</strong> Dalam implementasi nyata, ACS akan mengirimkan request ke ONT/ONU di URL tersebut</p>
+      <a href="/">Back to Home</a>
+    </body>
+    </html>
+  `);
 });
 
-const dashboardServer = app.listen(ACS_CONFIG.dashboardPort, () => {
-    console.log(`\nDashboard running on port ${ACS_CONFIG.dashboardPort}`);
-    console.log(`Dashboard URL: http://localhost:${ACS_CONFIG.dashboardPort}/dashboard`);
-    console.log(`Username: ${ACS_CONFIG.username}`);
-    console.log(`Password: ${ACS_CONFIG.password}`);
-    console.log('\nAccess points:');
-    console.log(`- Dashboard: http://localhost:${ACS_CONFIG.dashboardPort}/dashboard`);
-    console.log(`- API Modems: http://localhost:${ACS_CONFIG.dashboardPort}/api/modems`);
-    console.log(`- Status: http://localhost:${ACS_CONFIG.dashboardPort}/status`);
+// ========== HOME PAGE ==========
+app.get('/', (req, res) => {
+  const serverUrl = `${req.protocol}://${req.get('host')}`;
+  const localIp = getLocalIP();
+  
+  res.send(`
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="UTF-8">
+      <title>${ACS_CONFIG.serverName}</title>
+      <style>
+        body { font-family: Arial, sans-serif; margin: 20px; line-height: 1.6; background: #f5f5f5; }
+        .container { max-width: 1200px; margin: 0 auto; background: white; padding: 30px; border-radius: 10px; box-shadow: 0 0 20px rgba(0,0,0,0.1); }
+        header { background: linear-gradient(135deg, #007bff, #6610f2); color: white; padding: 30px; border-radius: 10px; margin-bottom: 30px; }
+        .card { background: #f8f9fa; border: 1px solid #ddd; border-radius: 8px; padding: 25px; margin: 20px 0; }
+        h1, h2, h3 { color: #333; }
+        .btn { display: inline-block; padding: 12px 25px; color: white; border-radius: 6px; margin: 8px; text-decoration: none; font-weight: bold; }
+        .btn-primary { background: #007bff; }
+        .btn-primary:hover { background: #0056b3; }
+        .btn-success { background: #28a745; }
+        .btn-success:hover { background: #218838; }
+        .btn-warning { background: #ffc107; color: #212529; }
+        .btn-warning:hover { background: #e0a800; }
+        .credential-box { background: #fff3cd; padding: 20px; border-radius: 8px; margin: 20px 0; }
+        .warning-box { background: #f8d7da; color: #721c24; padding: 20px; border-radius: 8px; margin: 20px 0; border-left: 5px solid #dc3545; }
+        .info-box { background: #d1ecf1; color: #0c5460; padding: 20px; border-radius: 8px; margin: 20px 0; border-left: 5px solid #17a2b8; }
+        table { width: 100%; border-collapse: collapse; margin: 10px 0; }
+        th, td { border: 1px solid #ddd; padding: 10px; text-align: left; }
+        th { background: #f2f2f2; }
+        .status { display: inline-block; padding: 5px 15px; border-radius: 20px; font-weight: bold; }
+        .status-online { background: #d4edda; color: #155724; }
+      </style>
+    </head>
+    <body>
+      <div class="container">
+        <header>
+          <h1>${ACS_CONFIG.serverName}</h1>
+          <p>Automatic Configuration Server for ONT/ONU Devices</p>
+          <div class="status status-online">● ONLINE</div>
+        </header>
+        
+        <div class="warning-box">
+          <h3>⚠️ PERHATIAN: WIFI OPEN NETWORK</h3>
+          <p>Server ini mengkonfigurasi WiFi dengan <strong>TANPA KEAMANAN (OPEN NETWORK)</strong>.</p>
+          <p>SSID: <strong>${ACS_CONFIG.wifi.ssid}</strong> akan terbuka untuk umum tanpa password.</p>
+        </div>
+        
+        <div class="info-box">
+          <h3>📌 FITUR KONFIGURASI:</h3>
+          <ul>
+            <li>SSID WiFi: <strong>${ACS_CONFIG.wifi.ssid}</strong> (Open Network)</li>
+            <li>DHCP Server: <strong>DISABLED</strong></li>
+            <li>ConnectionRequest URL: <strong>${ACS_CONFIG.connectionRequest.url}</strong> (Fixed di ONT/ONU)</li>
+            <li>Support: Huawei & ZTE ONT/ONU</li>
+          </ul>
+        </div>
+        
+        <div class="credential-box">
+          <h3>🔐 CREDENTIALS UNTUK DIISI DI ONT/ONU:</h3>
+          <table>
+            <tr><th>Parameter</th><th>Value</th></tr>
+            <tr><td><strong>ACS URL</strong></td><td><code>http://${localIp}:${PORT}/acs</code></td></tr>
+            <tr><td><strong>Username</strong></td><td><code>${ACS_CONFIG.username}</code></td></tr>
+            <tr><td><strong>Password</strong></td><td><code>${ACS_CONFIG.password}</code></td></tr>
+          </table>
+          <p><strong>Catatan:</strong> ConnectionRequest URL tidak bisa diubah di ONT/ONU, tetap gunakan default</p>
+        </div>
+        
+        <div class="card">
+          <h2>🚀 Quick Actions</h2>
+          <div>
+            <a class="btn btn-primary" href="/acs/test/huawei">Test Huawei Config</a>
+            <a class="btn btn-primary" href="/acs/test/zte">Test ZTE Config</a>
+            <a class="btn btn-success" href="/acs/devices">View Connected Devices</a>
+            <a class="btn btn-warning" href="/acs/test-connection-request">Test Connection Request</a>
+          </div>
+        </div>
+        
+        <div class="card">
+          <h2>📡 Server Information</h2>
+          <table>
+            <tr><td><strong>Server URL</strong></td><td><code>http://${localIp}:${PORT}</code></td></tr>
+            <tr><td><strong>ACS Endpoint</strong></td><td><code>http://${localIp}:${PORT}/acs</code></td></tr>
+            <tr><td><strong>Connection Request URL</strong></td><td><code>${ACS_CONFIG.connectionRequest.url}</code></td></tr>
+            <tr><td><strong>Connected Devices</strong></td><td>${connectedDevices.size}</td></tr>
+            <tr><td><strong>Server Uptime</strong></td><td>${process.uptime().toFixed(2)} seconds</td></tr>
+          </table>
+        </div>
+        
+        <div class="card">
+          <h2>📝 Panduan Konfigurasi ONT/ONU</h2>
+          
+          <h3>Huawei:</h3>
+          <ol>
+            <li>Login ke ONT (biasanya 192.168.1.1)</li>
+            <li>Pergi ke <strong>System Tools → TR-069 Client</strong></li>
+            <li>Isi:
+              <ul>
+                <li><strong>ACS URL:</strong> http://${localIp}:${PORT}/acs</li>
+                <li><strong>Username:</strong> ${ACS_CONFIG.username}</li>
+                <li><strong>Password:</strong> ${ACS_CONFIG.password}</li>
+                <li><strong>Connection Request:</strong> Biarkan default (tidak bisa diubah)</li>
+              </ul>
+            </li>
+            <li>Save dan reboot</li>
+          </ol>
+          
+          <h3>ZTE:</h3>
+          <ol>
+            <li>Login ke ONT (biasanya 192.168.1.1)</li>
+            <li>Pergi ke <strong>Management → CWMP Settings</strong></li>
+            <li>Isi:
+              <ul>
+                <li><strong>ACS URL:</strong> http://${localIp}:${PORT}/acs</li>
+                <li><strong>Username:</strong> ${ACS_CONFIG.username}</li>
+                <li><strong>Password:</strong> ${ACS_CONFIG.password}</li>
+                <li><strong>Connection Request:</strong> Biarkan default</li>
+              </ul>
+            </li>
+            <li>Save dan reboot</li>
+          </ol>
+        </div>
+        
+        <div class="card">
+          <h2>🔗 API Endpoints</h2>
+          <table>
+            <tr><th>Endpoint</th><th>Description</th></tr>
+            <tr><td><code>POST /acs</code></td><td>Main ACS endpoint (requires auth)</td></tr>
+            <tr><td><code>GET /acs/config/:vendor/:serial</code></td><td>Download config file</td></tr>
+            <tr><td><code>GET /acs/devices</code></td><td>List connected devices</td></tr>
+            <tr><td><code>GET /acs/test/:vendor</code></td><td>Test config generator</td></tr>
+            <tr><td><code>POST /connection-request</code></td><td>Connection Request endpoint</td></tr>
+          </table>
+        </div>
+        
+        <footer style="text-align: center; margin-top: 30px; padding-top: 20px; border-top: 1px solid #ddd; color: #6c757d;">
+          <p>${ACS_CONFIG.serverName} • ${ACS_CONFIG.adminEmail} • Port: ${PORT}</p>
+          <p>WiFi: ${ACS_CONFIG.wifi.ssid} (Open Network) • DHCP: ${ACS_CONFIG.network.dhcpEnabled ? 'Enabled' : 'Disabled'}</p>
+        </footer>
+      </div>
+    </body>
+    </html>
+  `);
 });
 
-// Cleanup modems yang lama
-setInterval(() => {
-    const now = new Date();
-    const thirtyMinutesAgo = new Date(now.getTime() - 30 * 60000);
-    
-    for (const [deviceId, modem] of connectedModems.entries()) {
-        if (modem.lastSeen < thirtyMinutesAgo) {
-            console.log(`Removing stale modem: ${deviceId}`);
-            modemHistory.push({
-                ...modem,
-                timestamp: new Date(),
-                action: 'timeout'
-            });
-            connectedModems.delete(deviceId);
-        }
+// Helper function to get local IP
+function getLocalIP() {
+  const interfaces = require('os').networkInterfaces();
+  for (const name of Object.keys(interfaces)) {
+    for (const iface of interfaces[name]) {
+      if (iface.family === 'IPv4' && !iface.internal) {
+        return iface.address;
+      }
     }
-}, 60000);
+  }
+  return 'localhost';
+}
 
-module.exports = { app, connectedModems };
+// Start server
+const server = app.listen(PORT, () => {
+  const localIp = getLocalIP();
+  console.log(`
+╔══════════════════════════════════════════════════════════════════════════════╗
+║                         ACS SERVER BERJALAN                                  ║
+╠══════════════════════════════════════════════════════════════════════════════╣
+║  🔐 AUTHENTICATION REQUIRED                                                  ║
+║  Username: ${ACS_CONFIG.username}                                           ║
+║  Password: ${ACS_CONFIG.password}                                           ║
+╠══════════════════════════════════════════════════════════════════════════════╣
+║  🌐 SERVER URLS:                                                             ║
+║  • Local:      http://localhost:${PORT}                                     ║
+║  • Network:    http://${localIp}:${PORT}                                    ║
+║  • ACS:        http://${localIp}:${PORT}/acs                                ║
+╠══════════════════════════════════════════════════════════════════════════════╣
+║  📡 FITUR KONFIGURASI:                                                       ║
+║  • SSID: ${ACS_CONFIG.wifi.ssid}                                            ║
+║  • SECURITY: ${ACS_CONFIG.wifi.security} (OPEN NETWORK)                     ║
+║  • DHCP: DISABLED                                                           ║
+║  • ConnectionRequest: ${ACS_CONFIG.connectionRequest.url}                   ║
+╠══════════════════════════════════════════════════════════════════════════════╣
+║  ⚠️  PERHATIAN:                                                              ║
+║  • WiFi TANPA KEAMANAN (open network)                                       ║
+║  • ConnectionRequest URL tidak bisa diubah di ONT/ONU                       ║
+╚══════════════════════════════════════════════════════════════════════════════╝
+  `);
+  console.log('\n📡 Server siap menerima koneksi dari ONT/ONU...\n');
+  console.log('⚠️  KONFIGURASI ONT/ONU:');
+  console.log(`   URL: http://${localIp}:${PORT}/acs`);
+  console.log(`   Username: ${ACS_CONFIG.username}`);
+  console.log(`   Password: ${ACS_CONFIG.password}`);
+  console.log(`   ConnectionRequest: ${ACS_CONFIG.connectionRequest.url} (fixed, jangan diubah)`);
+  console.log('\n⚠️  PERINGATAN: WiFi akan dikonfigurasi sebagai OPEN NETWORK (tanpa password)!\n');
+});
+
+// Handle graceful shutdown
+process.on('SIGINT', () => {
+  console.log('\n\n🛑 Server ACS dihentikan');
+  console.log(`📊 Total device terhubung: ${connectedDevices.size}`);
+  process.exit(0);
+});
